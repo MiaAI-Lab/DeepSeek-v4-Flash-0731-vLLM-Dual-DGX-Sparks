@@ -11,8 +11,9 @@
 #    2. recipe     - clone (or reuse) the recipe repo into ./dspark-recipe
 #    3. env        - write .env.dspark for YOUR cluster (incl. auto-detected
 #                    RoCE/NCCL settings)
-#    4. build      - NVFP4 Stage-C runtime image on BOTH nodes (skipped if
-#                    already present; force with --rebuild)
+#    4. pull       - pull pre-built image from ghcr.io on head, then sync
+#                    to worker via docker save/scp/load (skipped if present;
+#                    force with --rebuild)
 #    5. cache      - HF model cache on BOTH nodes (skipped with --quick)
 #    6. patch4     - official-0731 shared-expert fix; verified in the image,
 #                    auto-applied via read-only bind-mount if the image is old
@@ -27,8 +28,8 @@
 #
 #  Usage:
 #     ./start.sh              full bring-up (recommended first run)
-#     ./start.sh --quick      skip build + model download, just start
-#     ./start.sh --rebuild    force image rebuild on both nodes
+#     ./start.sh --quick      skip image pull + model download, just start
+#     ./start.sh --rebuild    force image re-pull from ghcr.io
 #     ./start.sh stop         stop both nodes
 #     ./start.sh status       status of both nodes + API
 #     ./start.sh logs [-w] [N]   tail head logs (add -w for worker, N lines)
@@ -47,6 +48,7 @@ WORKER_DIR="/home/zurih/dspark-recipe"    # where the recipe lives on the worker
 RECIPE_REPO="https://github.com/tonyd2wild/DeepSeek-v4-Flash-0731-DSpark-1M-NVFP4-KV-2x-DGX-Spark"
 SERVED_MODEL_NAME="deepseek-v4-flash-dspark"        # name clients use
 DSPARK_VLLM_IMAGE="vllm-026-gb10-dsv4-dspark:latest"
+GHCR_IMAGE="ghcr.io/miaai-lab/deepseek-v4-flash-0731-dspark:latest"  # pre-built image
 
 HF_CACHE="${HOME}/.cache/huggingface"                 # head HF cache
 WORKER_HF_CACHE="/home/zurih/.cache/huggingface"      # worker HF cache (zurih)
@@ -110,8 +112,8 @@ Usage: ./start.sh [flags] | <command>
   (default)          full bring-up: recipe -> env -> build -> cache -> patch4
                      -> start (worker first) -> wait -> smoke
   --quick            skip image build and model download, just start
-  --rebuild          force image rebuild on both nodes
-  --no-build         skip image build (image must already exist on both nodes)
+  --rebuild          force image re-pull from ghcr.io on both nodes
+  --no-build         skip image pull/sync (image must already exist on both nodes)
   --no-cache         skip model cache prep
 
   stop               stop head + worker containers
@@ -293,21 +295,36 @@ EOF
   info "  NCCL worker: hca=$WORKER_NCCL_IB_HCA  sock=$WORKER_NCCL_SOCKET_IFNAME  gid=$WORKER_NCCL_IB_GID_INDEX"
 }
 
-# --- step 4: build ----------------------------------------------------------
-build_images() {
-  if [ "${REBUILD:-0}" = "1" ]; then
-    info "Forcing image rebuild on both nodes (--rebuild)..."
-  elif image_on local && image_on worker; then
-    ok "Runtime image $DSPARK_VLLM_IMAGE already present on both nodes (use --rebuild to force)."
-    return 0
+# --- step 4: pull / sync image ---------------------------------------------
+pull_image() {
+  # Pull from ghcr.io if not present locally
+  if [ "${REBUILD:-0}" = "1" ] || ! image_on local; then
+    info "Pulling $GHCR_IMAGE ..."
+    docker pull "$GHCR_IMAGE"
+    # Tag with the local name if different
+    if [ "$GHCR_IMAGE" != "$DSPARK_VLLM_IMAGE" ]; then
+      docker tag "$GHCR_IMAGE" "$DSPARK_VLLM_IMAGE"
+    fi
+    ok "Image pulled to head."
   else
-    info "Runtime image missing on a node; building."
+    ok "Image $DSPARK_VLLM_IMAGE already present on head."
   fi
-  info "Building NVFP4 Stage-C runtime on head + worker (first run pulls the base image and builds 4 stages x 2 nodes - this takes a while)..."
-  ( cd "$RECIPE_DIR" && ./build-dspark-vllm-runtime.sh )
-  image_on local  || die "head build did not produce $DSPARK_VLLM_IMAGE"
-  image_on worker || die "worker build did not produce $DSPARK_VLLM_IMAGE"
-  ok "Runtime image built on both nodes."
+}
+sync_image_to_worker() {
+  if image_on worker && [ "${REBUILD:-0}" != "1" ]; then
+    ok "Image $DSPARK_VLLM_IMAGE already present on worker."
+    return 0
+  fi
+  info "Syncing image to worker (save + transfer + load)..."
+  local tmpfile
+  tmpfile="/tmp/dspark-image-$(date +%s).tar"
+  docker save "$DSPARK_VLLM_IMAGE" -o "$tmpfile"
+  info "  Image saved ($(du -h "$tmpfile" | cut -f1)). Transferring to $WORKER_SSH ..."
+  scp -q "$tmpfile" "$WORKER_SSH:/tmp/dspark-image.tar"
+  ssh "$WORKER_SSH" "docker load -i /tmp/dspark-image.tar && rm -f /tmp/dspark-image.tar"
+  rm -f "$tmpfile"
+  image_on worker || die "worker did not load $DSPARK_VLLM_IMAGE"
+  ok "Image synced to worker."
 }
 
 # --- step 5: model cache ----------------------------------------------------
@@ -549,11 +566,12 @@ main() {
   write_env
 
   if [ "${NO_BUILD:-0}" = "1" ]; then
-    warn "Skipping image build (--no-build/--quick)."
+    warn "Skipping image pull/sync (--no-build/--quick)."
     image_on local  || die "image $DSPARK_VLLM_IMAGE missing on head - run ./start.sh (full) once."
     image_on worker || die "image $DSPARK_VLLM_IMAGE missing on worker - run ./start.sh (full) once."
   else
-    build_images
+    pull_image
+    sync_image_to_worker
   fi
 
   if [ "${NO_CACHE:-0}" = "1" ]; then
