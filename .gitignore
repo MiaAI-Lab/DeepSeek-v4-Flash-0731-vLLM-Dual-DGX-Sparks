@@ -1,0 +1,11 @@
+# Ignore everything
+*
+
+# Except these files
+!start.sh
+!stop.sh
+!README.md
+!LICENSE.md
+
+# Allow .gitignore itself
+!.gitignore
